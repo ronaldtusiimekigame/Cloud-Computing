@@ -1,0 +1,17 @@
+.env
+*.json
+!package*.json
+service-account*.json
+*-key.json
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.idea/
+.vscode/
+*.log
+data/raw/*.csv
+!data/raw/.gitkeep
+data/processed/
