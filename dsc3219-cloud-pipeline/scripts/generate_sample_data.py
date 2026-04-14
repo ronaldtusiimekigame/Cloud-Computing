@@ -1,5 +1,5 @@
 """
-Generate a small CSV for the pipeline demo (fits GCS/BigQuery free tiers).
+Generate a small CSV for the local PostgreSQL + Spark pipeline demo.
 Run: python scripts/generate_sample_data.py
 """
 from __future__ import annotations

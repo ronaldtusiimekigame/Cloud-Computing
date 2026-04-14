@@ -1,4 +1,4 @@
-# Local tooling: upload to GCS, load into BigQuery, generate sample data
-google-cloud-storage>=2.14.0
-google-cloud-bigquery>=3.14.0
+# Local tooling: load CSV to PostgreSQL and run Spark job
 python-dotenv>=1.0.0
+psycopg[binary]>=3.2.0
+pyspark>=3.5.0

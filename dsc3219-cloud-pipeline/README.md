@@ -1,52 +1,31 @@
-# DSC3219 — Distributed data pipeline (GCP + Databricks)
+# DSC3219 - Distributed data pipeline (Docker + PostgreSQL + Apache Spark)
 
-Scaffold for **UGC DSC3219**: distributed storage (GCS) → **Apache Spark** (Databricks Community or paid) → **warehouse** (BigQuery), with scripts you can reference in your SRS, design, and report.
+This project now runs fully locally with Docker:
 
-## Architecture (for your diagram)
+1. Generate a sample dataset.
+2. Load raw rows into PostgreSQL.
+3. Run a Spark aggregation job.
+4. Store the summarized output back in PostgreSQL.
+
+## Architecture
 
 ```text
-[ Local / CI ] --upload--> [ Google Cloud Storage: raw/ ]
-                                |
-                                v
-                    [ Databricks: PySpark aggregate ]
-                                |
-                                v
-[ Google Cloud Storage: processed/ (Parquet) ] --load--> [ BigQuery: summary table ]
+[ Local CSV ]
+     |
+     v
+[ Python loader ] ---> [ PostgreSQL: pipeline.raw_sales ] <--- JDBC ---> [ Spark Master/Worker ]
+                                                           |
+                                                           v
+                                          [ PostgreSQL: pipeline.sales_by_region ]
 ```
-
-Optional for Milestone 3: a tiny web UI with **Firebase Authentication** or **Identity Platform** calling a **Cloud Run** or **Cloud Function** that only allows signed URLs / IAM-backed access — add only if your scope allows time.
 
 ## Prerequisites
 
-- GCP account (BigQuery + GCS free tiers; keep data small).
-- [Databricks](https://www.databricks.com/) account (Community Edition has limits; Spark is available).
-- Python 3.10+ locally for scripts.
-- `gcloud` CLI (optional; you can create buckets in the console).
+- Docker Desktop (with Compose support)
+- Python 3.10+
+- PowerShell terminal
 
-## One-time GCP setup
-
-1. Create a project; enable **Cloud Storage** and **BigQuery** APIs.
-2. Create two buckets (names must be globally unique), e.g. `dsc3219-yourname-raw` and `dsc3219-yourname-processed`, region **US** (or another region aligned with BigQuery dataset location).
-3. Create a **service account** for automation (e.g. `dsc3219-pipeline`) with roles:
-   - `Storage Object Admin` (or narrower: custom role with `storage.objects.*` on your buckets)
-   - `BigQuery Data Editor` and `BigQuery Job User` on the project or dataset
-4. Download a JSON key for local scripts (`GOOGLE_APPLICATION_CREDENTIALS`). **Do not commit** the key; `.gitignore` excludes `*.json` keys.
-
-## IAM (report screenshots)
-
-- **Principle of least privilege**: the SA used by Spark/Databricks should only read `raw/` and write `processed/` on the buckets you use.
-- Document **bucket-level IAM** or **uniform bucket-level access** and which principals can read/write.
-- For BigQuery, document dataset/table permissions and separation between **raw load** and **analytics** roles.
-
-## Databricks: GCS access
-
-1. Spark on Databricks needs the **Hadoop GCS connector**. In **Cluster → Libraries → Maven**, add coordinates such as:
-   - `com.google.cloud.bigdataoss:gcs-connector:hadoop3-2.2.9`  
-   Match the **Hadoop 3** line to your **Databricks Runtime** (adjust version if the UI suggests a newer one).
-2. **Spark config** (cluster or job): set `fs.gs.impl`, `google.cloud.auth.service.account`, and point to a JSON key uploaded to **DBFS** (e.g. `/FileStore/gcp-key.json`) or use a **secret** and write the key at cluster init. Never commit keys to Git.
-3. Import this repo with **Databricks Repos** or upload `spark/aggregate_job.py` and `notebooks/dsc3219_aggregate.ipynb` to your workspace.
-
-## Local workflow (Windows PowerShell)
+## One-time setup
 
 ```powershell
 cd dsc3219-cloud-pipeline
@@ -54,52 +33,77 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy .env.example .env
-# Edit .env: GCP_PROJECT_ID, GCS_BUCKET_RAW, GCS_BUCKET_PROCESSED, BQ_*, path to GOOGLE_APPLICATION_CREDENTIALS
-
-python scripts/generate_sample_data.py
-python scripts/upload_to_gcs.py
 ```
 
-Run the notebook on Databricks (widgets → `%run`), then load Parquet into BigQuery:
+`.env` defaults are already suitable for local Docker usage. Keep secrets in `.env` only.
+
+## Run pipeline
+
+### 1) Start PostgreSQL + Spark containers
 
 ```powershell
-# Default: load Parquet from gs://GCS_BUCKET_PROCESSED/processed/sales_by_region/
-python scripts/bq_load_from_gcs.py
+docker compose up -d
 ```
 
-To load **CSV** from `raw/` without Spark (quick test), set in `.env`:
+Services started:
+- PostgreSQL on `localhost:5432`
+- Spark master UI on `http://localhost:8080`
 
-```text
-BQ_LOAD_FORMAT=CSV
-BQ_LOAD_URI=gs://YOUR_BUCKET/raw/sample_sales.csv
-BQ_TABLE_AGGREGATES=raw_sales_sample
+### 2) Generate demo input
+
+```powershell
+python scripts/generate_sample_data.py
 ```
 
-Then run `python scripts/bq_load_from_gcs.py`.
+### 3) Load CSV into PostgreSQL raw table
 
-## Milestone mapping
+```powershell
+python scripts/load_raw_to_postgres.py
+```
 
-| Milestone | What to submit |
-|-----------|----------------|
-| 1 — SRS | Goals, functional/non-functional requirements, constraints; reference this pipeline. |
-| 2 — Design | Architecture diagram, middleware (GCS, Spark, BigQuery, Databricks), data flow. |
-| 3 — Implementation | Working upload + Spark job + BQ table; IAM and secure handling of keys; optional auth UI. |
-| 4 — Presentation | Record 2–3 min walkthrough: buckets, cluster, job output, BQ row counts. |
-| 5 — Report | IEEE style, Trebuchet MS 12pt; replace any “3D asset” wording with **data assets** (datasets, tables, buckets). |
+This populates `pipeline.raw_sales`.
 
-## Single-cloud, no Databricks (alternative)
+### 4) Run Spark aggregation and write results to PostgreSQL
 
-If you must avoid Databricks: keep **GCS + BigQuery**, run **SQL transforms in BigQuery** (scheduled query or script) instead of Spark, and state clearly in the report that **parallel execution is provided by BigQuery’s distributed engine** rather than Spark — confirm with your lecturer that this satisfies “processing stage.”
+```powershell
+docker compose exec -e POSTGRES_PASSWORD=dsc3219pass spark-master spark-submit `
+  --master spark://spark-master:7077 `
+  --packages org.postgresql:postgresql:42.7.3 `
+  /opt/project/spark/aggregate_job.py `
+  --jdbc-url jdbc:postgresql://postgres:5432/dsc3219_pipeline `
+  --user dsc3219 `
+  --password dsc3219pass `
+  --input-table pipeline.raw_sales `
+  --output-table pipeline.sales_by_region
+```
 
-## Fault tolerance & scalability (report bullets)
+If you change credentials in `.env`, update the command values to match.
 
-- **GCS**: regional redundancy; document **lifecycle** and **versioning** if you enable them.
-- **BigQuery**: automatic scaling; document **partitioning** if you add partition columns later.
-- **Databricks**: cluster restarts; **idempotent** `write.mode("overwrite")` for Parquet output.
-- **Failure handling**: if Spark fails, raw data remains in `raw/`; re-run job; document **retry** in design.
+### 5) Verify output table
 
-## References
+```powershell
+docker compose exec postgres psql -U dsc3219 -d dsc3219_pipeline -c "SELECT * FROM pipeline.sales_by_region ORDER BY region;"
+```
 
-- [Google Cloud Storage](https://cloud.google.com/storage/docs)
-- [BigQuery pricing / free tier](https://cloud.google.com/bigquery/pricing)
-- [Databricks](https://docs.databricks.com/)
+Expected output: 4 region rows with `total_qty` and `revenue`.
+
+## Useful files
+
+- `docker-compose.yml` - local Spark + PostgreSQL stack
+- `scripts/generate_sample_data.py` - sample CSV generator
+- `scripts/load_raw_to_postgres.py` - raw ingestion script
+- `spark/aggregate_job.py` - Spark aggregation job (JDBC in/out)
+- `sql/init.sql` - schema/bootstrap for PostgreSQL
+- `sql/check_results.sql` - quick validation query
+
+## Stop services
+
+```powershell
+docker compose down
+```
+
+To also remove database volume:
+
+```powershell
+docker compose down -v
+```

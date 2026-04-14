@@ -1,63 +1,54 @@
 """
-PySpark aggregation job for Databricks: raw CSV in GCS -> Parquet summary in GCS -> BigQuery load (separate script).
-
-Databricks: attach cluster libraries (Maven), for example:
-  com.google.cloud.bigdataoss:gcs-connector:hadoop3-2.2.9
-  (match Hadoop 3.x on your runtime; check Databricks release notes.)
-
-Cluster Spark config (example — prefer Secret Scope for the key):
-  spark.hadoop.fs.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem
-  spark.hadoop.fs.AbstractFileSystem.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS
-  spark.hadoop.google.cloud.auth.service.account.enable true
-  spark.hadoop.google.cloud.auth.service.account.json.keyfile /dbfs/FileStore/gcp-key.json
-
-Create notebook widgets: input_gcs_path, output_gcs_path
-  e.g. gs://YOUR_BUCKET/raw/sample_sales.csv
-       gs://YOUR_BUCKET/processed/sales_by_region
+PySpark aggregation job:
+PostgreSQL raw table -> Spark aggregate -> PostgreSQL summary table.
 """
 from __future__ import annotations
 
 import argparse
+import os
+import sys
+
+from dotenv import load_dotenv
 
 
-def resolve_paths() -> tuple[str, str]:
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--input", default=None)
-    parser.add_argument("--output", default=None)
-    args, _ = parser.parse_known_args()
-    if args.input and args.output:
-        return args.input, args.output
-    try:
-        w = dbutils.widgets  # type: ignore[name-defined]  # noqa: F821
-        return w.get("input_gcs_path"), w.get("output_gcs_path")
-    except NameError:
-        p = argparse.ArgumentParser(description="Aggregate sales by region.")
-        p.add_argument("--input", required=True, help="gs://bucket/raw/*.csv")
-        p.add_argument("--output", required=True, help="gs://bucket/processed/sales_by_region")
-        a = p.parse_args()
-        return a.input, a.output
+def parse_args() -> argparse.Namespace:
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Aggregate sales by region into PostgreSQL.")
+    parser.add_argument("--jdbc-url", default=os.environ.get("JDBC_URL"))
+    parser.add_argument("--user", default=os.environ.get("POSTGRES_USER"))
+    parser.add_argument("--password", default=os.environ.get("POSTGRES_PASSWORD"))
+    parser.add_argument("--input-table", default=os.environ.get("RAW_TABLE", "pipeline.raw_sales"))
+    parser.add_argument("--output-table", default=os.environ.get("AGG_TABLE", "pipeline.sales_by_region"))
+    args = parser.parse_args()
+
+    if not args.jdbc_url or not args.user or not args.password:
+        print("Set JDBC_URL, POSTGRES_USER, and POSTGRES_PASSWORD in .env or pass via CLI.")
+        sys.exit(1)
+    return args
 
 
 def main() -> None:
     from pyspark.sql import SparkSession
     from pyspark.sql import functions as F
 
-    input_path, output_path = resolve_paths()
+    args = parse_args()
 
     spark = SparkSession.builder.appName("dsc3219_aggregate").getOrCreate()
     try:
-        df = (
-            spark.read.option("header", True)
-            .option("inferSchema", True)
-            .csv(input_path)
-        )
+        jdbc_options = {
+            "url": args.jdbc_url,
+            "user": args.user,
+            "password": args.password,
+            "driver": "org.postgresql.Driver",
+        }
+        df = spark.read.format("jdbc").options(**jdbc_options, dbtable=args.input_table).load()
         agg = df.groupBy("region").agg(
             F.sum(F.col("quantity").cast("long")).alias("total_qty"),
             F.sum(F.col("quantity") * F.col("unit_price")).alias("revenue"),
         )
         agg = agg.orderBy("region")
-        agg.write.mode("overwrite").parquet(output_path)
-        print(f"Wrote Parquet to {output_path}")
+        agg.write.format("jdbc").options(**jdbc_options, dbtable=args.output_table).mode("overwrite").save()
+        print(f"Wrote aggregated rows to {args.output_table}")
     finally:
         spark.stop()
 
